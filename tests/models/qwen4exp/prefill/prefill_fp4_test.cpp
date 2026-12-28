@@ -972,9 +972,94 @@ int parity(cudaStream_t s) {
         f16_tok_ok = scales_ok && finite_ok && norm_ok && f16_rms <= kF16TokTol;
         std::printf("  quantize_tokens_f16 vs quantize_tokens H: rms %.3e, scales positive: %s\n", f16_rms, scales_ok ? "yes" : "NO");
     }
+    bool resident_ok = true;
+#if BASALT_CUDA_CC >= 80 && BASALT_CUDA_CC < 100
+    {
+        // Resident flat path (experts.cpp resident_fp4): plan_resident -> quantize_tokens[_f16] -> gu (dst_f16 in dm)
+        // -> quantize_f16 -> dn (FP32 in dm). Must match the grouped path bitwise on FP32 inputs and stay close on FP16.
+        fp4::ResidentBlobs table{};
+        for (int e = 0; e < E; ++e) table.ptr[e] = blob[(size_t) e];
+        Dev off_d((size_t) (E + 1) * 4), blk_d((size_t) (E + 1) * 4), ptrs_d((size_t) E * sizeof(unsigned long long));
+        ck(cudaMemcpyAsync(off_d.p, L.off.data(), (size_t) (E + 1) * 4, cudaMemcpyHostToDevice, s), "res off");
+        fp4::plan_resident(off_d.as<int32_t>(), E, blk_d.as<int32_t>(), table, ptrs_d.as<unsigned long long>(), s);
+
+        const auto al256 = [](size_t v) { return (v + 255) & ~(size_t) 255; };
+        const size_t a4x_b = al256(fp4::token_bytes(T, N)), gsx_b = al256((size_t) T * 4);
+        const size_t a4h_b = al256(fp4::a4_bytes(rows, FF, E)), gsh_b = al256((size_t) rows * 4);
+        Dev hid(std::max(a4x_b + gsx_b, a4h_b + gsh_b)), dm_res((size_t) rows * N * 4);
+
+        auto run_res = [&](bool use_f16, const uint16_t* x16_dev) {
+            ck(cudaMemsetAsync(dm_res.p, 0xff, dm_res.bytes, s), "res clr");
+            uint8_t* x_i8 = hid.as<uint8_t>();
+            float* x_gs = reinterpret_cast<float*>(x_i8 + a4x_b);
+            if (use_f16) fp4::quantize_tokens_f16(x16_dev, T, N, N, x_i8, x_gs, s);
+            else fp4::quantize_tokens(x_dev.as<float>(), T, N, N, x_i8, x_gs, s);
+            auto* h16 = reinterpret_cast<uint16_t*>(dm_res.p);
+            fp4::Product gu;
+            gu.blobs = ptrs_d.as<unsigned long long>();
+            gu.n = E; gu.bounds = off_d.as<int32_t>(); gu.blk_off = blk_d.as<int32_t>();
+            gu.blocks = fp4::max_blocks(rows, E);
+            gu.w_rows = 2 * FF; gu.w_cols = N; gu.ids = src_dev.as<int32_t>(); gu.tokens = T;
+            gu.a4 = x_i8; gu.gs = x_gs; gu.swiglu = true; gu.tail_off = TAIL_OFF;
+            gu.dst_f16 = h16; gu.ld_dst = FF;
+            fp4::run(gu, s);
+            uint8_t* h_i8 = hid.as<uint8_t>();
+            float* h_gs = reinterpret_cast<float*>(h_i8 + a4h_b);
+            fp4::quantize_f16(h16, off_d.as<int32_t>(), nullptr, E, h_i8, h_gs, FF, FF, rows, s);
+            fp4::Product dn;
+            dn.blobs = ptrs_d.as<unsigned long long>();
+            dn.n = E; dn.bounds = off_d.as<int32_t>(); dn.blk_off = blk_d.as<int32_t>();
+            dn.blocks = gu.blocks;
+            dn.w_off = DOWN_OFF; dn.w_rows = N; dn.w_cols = FF;
+            dn.a4 = h_i8; dn.gs = h_gs; dn.dst = dm_res.as<float>(); dn.ld_dst = N;
+            fp4::run(dn, s);
+            ck(cudaStreamSynchronize(s), "sync res");
+            return download(dm_res, (size_t) rows * N);
+        };
+
+        // Reference from run_group on the same FP32 input (same FP16 H boundary).
+        F4Run r_ref(rows);
+        bool gclear = true;
+        run_fp4_group(f4, r_ref, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, (int64_t) 1 << 40, gclear, s);
+        const std::vector<float> grp_y = download(b.dm, (size_t) rows * N);
+
+        const std::vector<float> res_f32 = run_res(false, nullptr);
+        const bool res_bit = std::memcmp(res_f32.data(), grp_y.data(), grp_y.size() * 4) == 0;
+
+        std::vector<uint16_t> x16_h(x.size());
+        for (size_t i = 0; i < x.size(); ++i) x16_h[i] = ggml_fp32_to_fp16(x[i]);
+        Dev x16_d(x16_h.size() * 2);
+        ck(cudaMemcpyAsync(x16_d.p, x16_h.data(), x16_d.bytes, cudaMemcpyHostToDevice, s), "res x16");
+        const std::vector<float> res_f16 = run_res(true, x16_d.as<uint16_t>());
+        // Compare FP16 resident path against run_group using the same FP16-quantized token planes (must be bitwise).
+        ck(cudaMemsetAsync(b.dm.p, 0xff, (size_t) rows * N * 4, s), "res grp f16 clr");
+        ck(cudaMemcpyAsync(b.bounds.p, L.bh.data(), L.bh.size() * 4, cudaMemcpyHostToDevice, s), "res grp f16 bounds");
+        fp4::quantize_tokens_f16(x16_d.as<uint16_t>(), T, N, N, f4.a4x.p, f4.gsx.as<float>(), s);
+        for (size_t j0 = 0; j0 < L.order.size(); j0 += GROUP) {
+            const int ngx = (int) std::min<size_t>(GROUP, L.order.size() - j0);
+            fp4::Group g;
+            g.n_embd = N; g.ff = FF; g.n = ngx;
+            for (int q = 0; q < ngx; ++q) g.blob[q] = blob[(size_t) L.order[j0 + (size_t) q]];
+            g.bounds_host = L.bh.data() + j0; g.bounds_dev = b.bounds.as<int32_t>() + j0;
+            g.ids = src_dev.as<int32_t>(); g.a4x = f4.a4x.p; g.gsx = f4.gsx.as<float>(); g.tokens = T;
+            g.down_off = DOWN_OFF; g.tail_off = TAIL_OFF;
+            g.h = r_ref.h.as<float>(); g.dm = b.dm.as<float>();
+            g.a4h = r_ref.a4h.p; g.gsh = r_ref.gsh.as<float>();
+            g.toh = r_ref.th.as<int32_t>(); g.rel = g.toh + (GROUP + 1);
+            fp4::run_group(g, (int64_t) 1 << 40, s);
+        }
+        ck(cudaStreamSynchronize(s), "sync res grp f16");
+        const std::vector<float> grp_f16 = download(b.dm, (size_t) rows * N);
+        const bool res_f16_bit = std::memcmp(res_f16.data(), grp_f16.data(), grp_f16.size() * 4) == 0;
+        const Err res_d = compare(res_f16, r_dbl, (size_t) rows);
+        resident_ok = res_bit && res_f16_bit && res_d.rms <= 0.2;
+        std::printf("  resident NVFP4 path: FP32 == run_group (bitwise): %s; FP16 == run_group (bitwise): %s, vs double rms %.3e -> %s\n",
+                    res_bit ? "yes" : "NO", res_f16_bit ? "yes" : "NO", res_d.rms, resident_ok ? "ok" : "FAIL");
+    }
+#endif
     constexpr double kF4GuTol = BASALT_CUDA_CC < 100 ? 3e-3 : 1e-5;
     constexpr double kF4DnTol = BASALT_CUDA_CC < 100 ? 1e-2 : 1e-4;
-    const bool ok = hidden_ok && batch_err.rms <= 1e-4 && split_ok && edge_ok && f16_tok_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
+    const bool ok = hidden_ok && batch_err.rms <= 1e-4 && split_ok && edge_ok && f16_tok_ok && resident_ok && fe.rms <= 0.2 && fm.rms <= 0.2 && grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
                     ef.rms <= 2e-2 && same_gather && zero_ok &&
                     f4gu <= kF4GuTol && f4dn.rms <= kF4DnTol && indep && planes_ok && fused_same && hrms <= kF4GuTol;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
