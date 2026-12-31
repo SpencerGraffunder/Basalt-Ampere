@@ -58,6 +58,26 @@ jobs:
           git config rerere.enabled true
           git config user.name "upstream-release-sync"
           git config user.email "actions@github.com"
+          # GITHUB_TOKEN can never carry the workflows permission (the permissions
+          # schema has no such key), so a push is refused when it carries a workflow
+          # file whose path+contents match no existing branch. Before pushing, put
+          # the fork's copies of upstream's workflow files back and drop workflow
+          # files the fork does not carry. The fork's own sync workflow is never
+          # touched - it is the tool doing the restoring.
+          restore_fork_workflows() {
+            local f
+            while IFS= read -r f; do
+              [ "$f" = ".github/workflows/$GITHUB_WORKFLOW" ] && continue
+              git checkout -q "origin/$DEF" -- "$f" 2>/dev/null || true
+            done < <(git ls-tree -r --name-only "origin/$DEF" .github/workflows/ 2>/dev/null)
+            for f in $(git ls-files .github/workflows); do
+              [ "$f" = ".github/workflows/$GITHUB_WORKFLOW" ] && continue
+              git cat-file -e "origin/$DEF:$f" 2>/dev/null || git rm -q -f "$f"
+            done
+            if ! git diff --cached --quiet; then
+              git commit -q -m "ci: keep the fork's workflow copies so the sync push is allowed"
+            fi
+          }
           DEF=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
           OLD=$(git rev-parse "origin/$DEF")
           git remote add upstream "$UPSTREAM_URL" >/dev/null
@@ -92,6 +112,7 @@ jobs:
           if [ -n "$IN_BRANCH" ]; then
             git fetch -q origin "$IN_BRANCH"
             git checkout -q -B sync-run "origin/$IN_BRANCH"
+            restore_fork_workflows
             echo "STATE=use-branch" >> "$GITHUB_OUTPUT"
             echo "BUILD=true" >> "$GITHUB_OUTPUT"
             if [ "$IN_DRY" != "true" ]; then echo "PUBLISH=true" >> "$GITHUB_OUTPUT"; fi
@@ -139,10 +160,7 @@ jobs:
               exit 0
             fi
           done
-          WT=$(git diff --name-only "refs/tags/$TAG..HEAD" | grep "^\.github/workflows/" | tr "\n" " " || true)
-          if [ -n "$WT" ]; then
-            echo "::notice::Sync range touches workflow files ($WT) - GITHUB_TOKEN may refuse these pushes; add a SYNC_TOKEN PAT (repo+workflow) if a push fails"
-          fi
+          restore_fork_workflows
           if [ "$IN_DRY" != "true" ]; then
             git push -q -f origin "HEAD:refs/heads/sync/$TAG"
           fi
